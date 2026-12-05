@@ -151,16 +151,27 @@ def chat_request(data, selection, timeout=600):
         timeout (int): Socket timeout in seconds.
 
     Returns:
-        HTTPResponse: Open backend response; the caller must close it.
+        HTTPResponse: Open backend response with token-budget headers; the caller
+            must close it. Every request, including selection probes, is budgeted
+            and pinned to the local snapshot whose tokenizer was used.
+
+    Raises:
+        ChatMemoryError: If input is invalid, oversized or cannot be tokenized.
     """
-    payload = dict(data)
-    payload["model"] = selection["path"] or selection["model"]
+    from chat_memory import protect_chat_request
+
+    payload, headers = protect_chat_request(data, selection)
     # Runtime model selection must not introduce arbitrary adapter/draft file access.
     payload["adapters"] = None
     payload["draft_model"] = None
     request = Request(backend_url(), json.dumps(payload).encode("utf-8"),
                       {"Content-Type": "application/json"}, method="POST")
-    return urlopen(request, timeout=timeout)
+    response = urlopen(request, timeout=timeout)
+    if 200 <= response.status < 300:
+        for name, value in headers.items():
+            del response.headers[name]
+            response.headers[name] = value
+    return response
 
 
 def image_registry():

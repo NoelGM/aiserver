@@ -48,8 +48,15 @@ def write_weights(path, tensor="weight"):
 
 
 def write_tokenizer(directory):
-    write_json(directory / "tokenizer_config.json", {})
+    write_json(directory / "tokenizer_config.json", {
+        "tokenizer_class": "PreTrainedTokenizerFast",
+        "chat_template": "{% for message in messages %}{{ message['role'] }}: "
+                         "{{ message['content'] }}\n{% endfor %}"
+                         "{% if add_generation_prompt %}assistant: {% endif %}",
+    })
     write_json(directory / "tokenizer.json", {
+        "added_tokens": [],
+        "pre_tokenizer": {"type": "Whitespace"},
         "model": {"type": "WordLevel", "vocab": {"[UNK]": 0}, "unk_token": "[UNK]"},
     })
 
@@ -71,6 +78,7 @@ class RuntimeTests(unittest.TestCase):
             write_tokenizer(directory)
             write_weights(directory / "model.safetensors")
             self.paths[name] = directory
+        self.paths[active.settings.chat.model] = self.paths["old/chat"]
         embedding = self.workspace / "embedding"
         write_json(embedding / "config.json",
                    {"architectures": ["BertModel"], "model_type": "bert"})
@@ -119,6 +127,9 @@ class RuntimeTests(unittest.TestCase):
         self.entered = threading.Event()
         self.release = threading.Event()
         self.fail_model = None
+        self.block_stream = False
+        self.stream_started = threading.Event()
+        self.stream_release = threading.Event()
         test = self
 
         class Backend(BaseHTTPRequestHandler):
@@ -134,6 +145,14 @@ class RuntimeTests(unittest.TestCase):
                 elif data.get("stream"):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
+                    if test.block_stream:
+                        self.end_headers()
+                        self.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n')
+                        self.wfile.flush()
+                        test.stream_started.set()
+                        test.stream_release.wait(5)
+                        self.wfile.write(b'data: [DONE]\n\n')
+                        return
                     body = b'data: {"text":"hello"}\n\ndata: [DONE]\n\n'
                 else:
                     self.send_response(200)
@@ -196,7 +215,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(probe["model"], str(self.paths["new/chat"]))
         status, result = self.request(active.CHAT_ROUTE, {
             "model": "/arbitrary/path", "adapters": "/arbitrary/adapter",
-            "draft_model": "remote/model", "messages": [], "max_tokens": 5,
+            "draft_model": "remote/model",
+            "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 5,
         })
         self.assertEqual(status, 200)
         self.assertEqual(result["model"], str(self.paths["new/chat"]))
@@ -215,7 +235,8 @@ class RuntimeTests(unittest.TestCase):
         self.block_model = str(self.paths["old/chat"])
         result = []
         thread = threading.Thread(target=lambda: result.append(
-            self.request(active.CHAT_ROUTE, {"messages": [], "max_tokens": 5})))
+            self.request(active.CHAT_ROUTE, {
+                "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 5})))
         thread.start()
         try:
             self.assertTrue(self.entered.wait(5))
@@ -225,10 +246,26 @@ class RuntimeTests(unittest.TestCase):
             self.release.set()
             thread.join(5)
         self.assertEqual(result[0][1]["model"], str(self.paths["old/chat"]))
-        status, stream = self.request(active.CHAT_ROUTE, {"messages": [], "stream": True})
+        status, stream = self.request(active.CHAT_ROUTE, {
+            "messages": [{"role": "user", "content": "Hi"}], "stream": True})
         self.assertEqual(status, 200)
         self.assertIn(b"data: [DONE]", stream)
         self.assertEqual(self.backend_requests[-1]["model"], str(self.paths["new/chat"]))
+
+    def test_chat_stream_relays_before_backend_finishes(self):
+        self.block_stream = True
+        body = json.dumps({"messages": [{"role": "user", "content": "Hi"}], "stream": True}).encode()
+        request = Request(f"http://127.0.0.1:{self.web.server_port}{active.CHAT_ROUTE}", body,
+                          {"Content-Type": "application/json"})
+        try:
+            with urlopen(request, timeout=3) as response:
+                self.assertTrue(self.stream_started.wait(3))
+                self.assertIn(b'"content":"hello"', response.readline())
+                self.assertFalse(self.stream_release.is_set())
+                self.stream_release.set()
+                self.assertIn(b"data: [DONE]", response.read())
+        finally:
+            self.stream_release.set()
 
     def test_embedding_is_selection_only_and_state_is_cross_process(self):
         status, state = self.request("/models/active",

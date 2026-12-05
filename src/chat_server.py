@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 from functools import partial
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.error import HTTPError
@@ -8,8 +9,10 @@ from urllib.parse import urlparse
 from active_models import CHAT_ROUTE, chat_request, read_selections, reset_active_models
 from model_management_server import ModelManagementMixin
 from configuration import ROOT, browser_settings, configure_logging, settings
+from chat_memory import ChatMemoryError, MEMORY_HEADERS
 
 logger = logging.getLogger(__name__)
+CHAT_SLOTS = threading.BoundedSemaphore(settings.chat.max_concurrent_requests)
 
 
 class ChatHandler(ModelManagementMixin, SimpleHTTPRequestHandler):
@@ -22,11 +25,26 @@ class ChatHandler(ModelManagementMixin, SimpleHTTPRequestHandler):
 
         Returns:
             None: Relays JSON or SSE bytes; malformed input returns 400 and
-            unavailable backends return 502. In-flight selections do not change.
+            oversized retained context returns 413, tokenizer failures return 503
+            and unavailable backends return 502. In-flight selections do not change.
+            Excess concurrent requests return 429 without reading the body or
+            entering the tokenizer/backend queue.
         """
         if urlparse(self.path).path != CHAT_ROUTE:
             self.send_json({"error": "Unknown endpoint"}, status=404)
             return
+        if not CHAT_SLOTS.acquire(blocking=False):
+            logger.warning("Chat proxy concurrency limit reached")
+            self.close_connection = True
+            self.send_json({"error": "Chat proxy is busy; retry after an active request finishes."},
+                           status=429)
+            return
+        try:
+            self._chat_post()
+        finally:
+            CHAT_SLOTS.release()
+
+    def _chat_post(self):
         try:
             selection = read_selections()["chat"]
             length = int(self.headers.get("Content-Length", "0"))
@@ -45,7 +63,23 @@ class ChatHandler(ModelManagementMixin, SimpleHTTPRequestHandler):
             try:
                 response = chat_request(data, selection)
             except HTTPError as exc:
-                response = exc
+                with exc:
+                    body = exc.read(4 * 1024 * 1024 + 1)
+                    error = None
+                    if len(body) <= 4 * 1024 * 1024:
+                        try:
+                            error = json.loads(body)
+                        except (ValueError, UnicodeError):
+                            logger.warning("Chat backend returned a non-JSON HTTP error: %s",
+                                           exc.code)
+                    if not isinstance(error, dict) or not error.get("error"):
+                        error = {"error": f"Chat backend returned HTTP {exc.code}: {exc.reason}"}
+                    self.send_json(error, status=exc.code)
+                return
+        except ChatMemoryError as exc:
+            logger.warning("Chat request rejected: %s", exc)
+            self.send_json({"error": str(exc)}, status=exc.status)
+            return
         except (OSError, ValueError) as exc:
             self.send_json({"error": f"Chat backend unavailable: {exc}"}, status=502)
             return
@@ -54,6 +88,10 @@ class ChatHandler(ModelManagementMixin, SimpleHTTPRequestHandler):
             self.send_header("Content-Type", response.headers.get(
                 "Content-Type", "application/json"))
             self.send_header("Cache-Control", "no-store")
+            if 200 <= response.status < 300:
+                for name in MEMORY_HEADERS:
+                    self.send_header(name, response.headers[name])
+                self.send_header("Access-Control-Expose-Headers", ", ".join(MEMORY_HEADERS))
             self.send_header("Connection", "close")
             self.close_connection = True
             self.end_headers()
