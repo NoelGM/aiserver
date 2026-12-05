@@ -64,6 +64,18 @@ settings = Dynaconf(
             "images.steps", "images.timeout", "images.quantize",
             "images.min_dimension", "images.max_dimension",
         )
+    ] + [
+        Validator(name, default=default, is_type_of=int, gte=minimum)
+        for name, default, minimum in (
+            ("chat.max_input_tokens", 4096, 1),
+            ("chat.max_output_tokens", 2048, 1),
+            ("chat.tokenizer_cache_size", 1, 1),
+            ("chat.prompt_cache_size", 1, 0),
+            ("chat.prompt_cache_bytes", 268435456, 0),
+            ("chat.prompt_concurrency", 1, 1),
+            ("chat.decode_concurrency", 1, 1),
+            ("chat.max_concurrent_requests", 1, 1),
+        )
     ] + [Validator("images.low_ram", must_exist=True, is_type_of=bool)],
 )
 settings.validators.validate()
@@ -141,7 +153,9 @@ def browser_settings():
     return {
         "chat": {
             "api_url": "/v1/chat/completions",
-            "max_tokens": settings.chat.max_tokens,
+            "max_tokens": min(settings.chat.max_tokens, settings.chat.max_output_tokens),
+            "max_input_tokens": settings.chat.max_input_tokens,
+            "max_output_tokens": settings.chat.max_output_tokens,
         },
         "images": {
             "generate_url": service_url(settings.images.generate_url, settings.images, "{hostname}"),
@@ -172,7 +186,9 @@ def main():
     parser.add_argument("service", choices=("web", "chat", "images", "embedding"))
     parser.add_argument(
         "field",
-        choices=("host", "port", "model", "generate_command", "edit_command", "health_url"),
+        choices=("host", "port", "model", "generate_command", "edit_command", "health_url",
+                 "max_output_tokens", "prompt_cache_size", "prompt_cache_bytes",
+                 "prompt_concurrency", "decode_concurrency"),
     )
     args = parser.parse_args()
     service = settings[args.service]

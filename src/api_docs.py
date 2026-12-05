@@ -204,8 +204,37 @@ def openapi_spec(catalog, configured):
         "summary": "Generate a chat response",
         "description": (
             "Web proxy captures the active chat selection per request and overrides model, "
-            "adapters and draft_model. Disable streaming for JSON. For direct MLX-LM access "
-            f"use its configured endpoint {chat_path}; direct requests do not use runtime defaults."
+            "adapters and draft_model. Counts the exact local MLX-LM tokenizer/template prompt "
+            f"(limit {settings.chat.max_input_tokens} tokens), without loading weights or downloading. "
+            "Retains system/developer instructions and the newest turn; drops oldest complete "
+            "turns when needed, never truncates message text or tools. Oversized removable old turns "
+            "are discarded; oversized retained individual messages "
+            "or retained context return 413; unavailable/broken tokenizers/templates return 503. "
+            "Individual retained-message guards sum real encodings of supplied fields, including "
+            "reasoning/calls/names, conservatively even if the template ignores them. Final prompt "
+            "counts use the exact template or MLX-LM role-prefix serialization. Startup defaults "
+            "resolve a local directory/cached HF snapshot and pin forwarding to that counted path. "
+            f"Output limits are capped at {settings.chat.max_output_tokens} tokens, including "
+            "max_completion_tokens (which takes precedence over max_tokens). "
+            "Non-null output limits must be positive integers; omitted/null max_tokens receives "
+            "the capped configured default. Malformed messages/options return JSON 400. "
+            "X-Chat-* response headers report trimming and final input tokens only on successful "
+            "HTTP 2xx JSON and SSE responses. Errors have explicit JSON bodies and no trimming headers. "
+            "X-Chat-Context-Trimmed is true only when context was removed, false otherwise. "
+            "For SSE this signals HTTP acceptance, not completed generation. Headers are exposed "
+            "through Access-Control-Expose-Headers without enabling cross-origin access. "
+            "Backend HTTP errors retain their status and JSON error object; invalid/non-JSON error "
+            "bodies become explicit JSON errors. Unavailable backends return JSON 502. "
+            f"At most {settings.chat.max_concurrent_requests} chat requests are admitted per web "
+            "process through the complete response relay; excess requests return JSON 429 "
+            "before reading bodies or queueing for the tokenizer/backend. "
+            "Slots are released on success, errors and disconnects. This admission cap does not "
+            "limit raw TCP connections/handler threads, direct backend traffic or model-switch probes "
+            "(serialized separately). Switch probe protection failures return 422 without changing "
+            "the selection. Cache/concurrency settings require restart and are not global RAM limits. "
+            "Only text content parts are supported; other OpenAI fields pass through subject "
+            "to MLX-LM support. Disable streaming for JSON. For direct MLX-LM access "
+            f"use its configured endpoint {chat_path}; direct requests bypass proxy budgets/defaults."
         ),
         "servers": [{"url": "/"}],
         "requestBody": {
@@ -219,23 +248,47 @@ def openapi_spec(catalog, configured):
                                   "description": "Optional; ignored by the active-model proxy."},
                         "messages": {"type": "array", "minItems": 1, "items": {
                             "type": "object",
-                            "required": ["role", "content"],
+                            "required": ["role"],
                             "properties": {
                                 "role": {"type": "string", "enum": [
-                                    "system", "user", "assistant", "tool",
+                                    "system", "developer", "user", "assistant", "tool", "function",
                                 ]},
-                                "content": {"type": "string"},
+                                "content": {"oneOf": [
+                                    {"type": "string", "nullable": True},
+                                    {"type": "array", "items": {
+                                        "type": "object", "required": ["type", "text"],
+                                        "properties": {"type": {"type": "string", "enum": ["text"]},
+                                                       "text": {"type": "string"}},
+                                    }},
+                                ], "description": "Text, text parts, or null for tool/function calls."},
+                                "name": {"type": "string"},
+                                "tool_call_id": {"type": "string"},
+                                "tool_calls": {"type": "array", "nullable": True,
+                                               "items": {"type": "object"}},
+                                "function_call": {"type": "object"},
                             },
                         }},
-                        "max_tokens": {"type": "integer", "minimum": 1,
-                                       "default": settings.chat.max_tokens},
+                        "max_tokens": {"type": "integer", "minimum": 1, "nullable": True,
+                                       "description": "Positive integer; clamped to max_output_tokens.",
+                                       "default": min(settings.chat.max_tokens,
+                                                      settings.chat.max_output_tokens)},
+                        "max_completion_tokens": {"type": "integer", "minimum": 1, "nullable": True,
+                                                  "description": "Takes precedence; clamped to the output cap."},
+                        "tools": {"type": "array", "items": {"type": "object"}},
+                        "tool_choice": {"description": "Forwarded subject to backend support.",
+                                        "oneOf": [{"type": "string"}, {"type": "object"}]},
+                        "chat_template_kwargs": {"type": "object",
+                                                 "description": "Model template options, e.g. enable_thinking. "
+                                                                "Tokenization/template overrides are rejected."},
+                        "role_mapping": {"type": "object", "additionalProperties": {"type": "string"},
+                                         "description": "MLX-LM role prefixes for models without a template."},
                         "temperature": {"type": "number", "minimum": 0},
                         "stream": {"type": "boolean", "default": False},
                     },
                 },
                 "example": {
                     "messages": [{"role": "user", "content": "Hello!"}],
-                    "max_tokens": settings.chat.max_tokens,
+                    "max_tokens": min(settings.chat.max_tokens, settings.chat.max_output_tokens),
                     "stream": False,
                 },
             }},
@@ -243,6 +296,20 @@ def openapi_spec(catalog, configured):
         "responses": {
             "200": {
                 "description": "OpenAI-compatible completion or server-sent events.",
+                "headers": {
+                    "X-Chat-Context-Trimmed": {
+                        "description": "On successful HTTP responses only: true if older messages "
+                                       "were removed; false otherwise. SSE completion is not guaranteed.",
+                        "schema": {"type": "string", "enum": ["true", "false"]},
+                    },
+                    **{name: {"description": description, "schema": {"type": "integer"}}
+                       for name, description in (
+                           ("X-Chat-Messages-Dropped", "Number of removed messages."),
+                           ("X-Chat-Input-Tokens", "Exact token count of the forwarded prompt."),
+                           ("X-Chat-Input-Token-Limit", "Configured input cap."),
+                           ("X-Chat-Output-Token-Limit", "Configured output cap."),
+                       )},
+                },
                 "content": {
                     "application/json": {"schema": {
                         "type": "object",
@@ -258,8 +325,11 @@ def openapi_spec(catalog, configured):
                 },
             },
             "400": error,
+            "413": error,
+            "429": error,
             "500": error,
             "502": error,
+            "503": error,
         },
     }
     for template, operation_id, summary, editing in (

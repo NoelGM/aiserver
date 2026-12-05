@@ -91,6 +91,13 @@ button {
     border: 1px solid #ddd;
 }
 
+.notice {
+    background: #fff3cd;
+    color: #664d03;
+    border: 1px solid #ffecb5;
+    font-size: 14px;
+}
+
 /* Chat input */
 
 #inputArea {

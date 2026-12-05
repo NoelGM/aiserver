@@ -47,6 +47,11 @@ get_setting() {
 CHAT_HOST=$(get_setting chat host) || exit 1
 CHAT_PORT=$(get_setting chat port) || exit 1
 MODEL=$(get_setting chat model) || exit 1
+CHAT_MAX_OUTPUT_TOKENS=$(get_setting chat max_output_tokens) || exit 1
+CHAT_PROMPT_CACHE_SIZE=$(get_setting chat prompt_cache_size) || exit 1
+CHAT_PROMPT_CACHE_BYTES=$(get_setting chat prompt_cache_bytes) || exit 1
+CHAT_PROMPT_CONCURRENCY=$(get_setting chat prompt_concurrency) || exit 1
+CHAT_DECODE_CONCURRENCY=$(get_setting chat decode_concurrency) || exit 1
 WEB_PORT=$(get_setting web port) || exit 1
 IMAGE_PORT=$(get_setting images port) || exit 1
 IMAGE_GENERATE_COMMAND=$(get_setting images generate_command) || exit 1
@@ -103,6 +108,11 @@ nohup env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 "$IMAGE_PYTHON" -m mlx_lm.serv
     --model "$MODEL" \
     --host "$CHAT_HOST" \
     --port "$CHAT_PORT" \
+    --max-tokens "$CHAT_MAX_OUTPUT_TOKENS" \
+    --prompt-cache-size "$CHAT_PROMPT_CACHE_SIZE" \
+    --prompt-cache-bytes "$CHAT_PROMPT_CACHE_BYTES" \
+    --prompt-concurrency "$CHAT_PROMPT_CONCURRENCY" \
+    --decode-concurrency "$CHAT_DECODE_CONCURRENCY" \
     > "$MLX_LOG" 2>&1 < /dev/null &
 
 # Wait for the chat API to become available

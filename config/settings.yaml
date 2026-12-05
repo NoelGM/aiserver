@@ -24,7 +24,38 @@ chat:
   port: 8080
   model: "mlx-community/gpt-oss-20b-OptiQ-4bit"
   api_url: "http://{hostname}:{port}/v1/chat/completions" # Backend target; browser uses web proxy.
-  max_tokens: 500
+  max_tokens: 2048
+  # Proxy budgets: max_tokens is the default, max_output_tokens is a hard cap.
+  # Environment overrides: AISERVER_CHAT__MAX_INPUT_TOKENS / __MAX_OUTPUT_TOKENS.
+  # Omitted budgets default to 4096/2048; positive integers required. Restart after edits.
+  # Protects every proxy send, including switch probes; direct MLX requests bypass budgets.
+  # Restrict direct backend access, e.g. chat.host: "127.0.0.1" for loopback only.
+  # Counting uses the local MLX-LM tokenizer/template, tools and generation prompt.
+  # No weights/downloads/remote code; startup defaults pin the counted local/HF snapshot.
+  # Remove oldest whole user/assistant/tool turns; retain system/developer and newest turn.
+  # Oversized removable history is discarded, not rejected. Retained fields are guarded
+  # conservatively with real encodings; the final prompt uses exact template tokenization.
+  # Never shorten individual text/tools: retained oversize returns JSON 413; tokenizer
+  # failure returns JSON 503, not an approximate count or unbounded backend request.
+  # GET /config.js exposes budgets and the capped default; /docs describes the full API.
+  max_input_tokens: 4096
+  max_output_tokens: 2048
+  tokenizer_cache_size: 1 # Local tokenizer objects only; no weights or prompt cache.
+  # Tokenizer use is serialized. Restart after modifying local tokenizer files.
+  # A separately launched backend must match start.sh's tokenizer/template settings;
+  # custom backend CLI chat templates or template arguments are not supported here.
+  # MLX-LM startup flags (restart required); byte cap is best-effort for batch caches.
+  prompt_cache_size: 1 # Set 0 to disable retained KV prompt caches.
+  prompt_cache_bytes: 268435456 # 256 MiB, not a limit on model/active inference memory.
+  # Cache flags allow zero; other limits require positive integers. start.sh wires MLX flags.
+  # Byte cap is not hard for non-batched inference; weights/active KV/allocator can exceed it.
+  prompt_concurrency: 1
+  decode_concurrency: 1
+  max_concurrent_requests: 1 # Web proxy admission cap; rejects excess with JSON 429.
+  # Override: AISERVER_CHAT__MAX_CONCURRENT_REQUESTS. Per web process, no waiting queue.
+  # Acquired before body parsing/tokenization; held through complete JSON/SSE relay.
+  # Released on success/errors/disconnects. Does not cap TCP connections/handler threads,
+  # direct backend traffic or model-management probes (serialized by the switch lock).
 
 embedding:
   model: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"

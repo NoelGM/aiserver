@@ -42,6 +42,8 @@ let messages =
         : message
     ).filter(message => message.role !== "assistant" || message.content);
 
+let chatRequest = null;
+
 saveConversation();
 
 
@@ -136,6 +138,8 @@ function showMessage(role, text) {
 
     chat.scrollTop =
         chat.scrollHeight;
+
+    return div;
 }
 
 
@@ -203,6 +207,96 @@ function extractFinalAnswer(content) {
     return content.trim();
 }
 
+function extractStreamingAnswer(content) {
+    // Keep incomplete control tokens out of the visible answer.
+    const markers = [
+        "<|channel|>", "<|end|>", "<|fim_suffix|>", "<|im_end|>"
+    ];
+    let withheld = 0;
+    for (const marker of markers) {
+        for (let length = 1; length < marker.length; length++) {
+            if (content.endsWith(marker.slice(0, length))) {
+                withheld = Math.max(withheld, length);
+            }
+        }
+    }
+    return extractFinalAnswer(withheld ? content.slice(0, -withheld) : content);
+}
+
+async function readChatStream(response, onContent) {
+    if (!response.body ||
+        !(response.headers.get("Content-Type") || "").includes("text/event-stream")) {
+        throw new Error("Formato de respuesta inesperado");
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let eventData = [];
+    let raw = "";
+    let finishReason = null;
+    let completed = false;
+
+    function processLine(line) {
+        if (line === "") {
+            if (!eventData.length) return;
+            const data = eventData.join("\n");
+            eventData = [];
+            if (data === "[DONE]") {
+                completed = true;
+                return;
+            }
+            const event = JSON.parse(data);
+            if (event.error) {
+                throw new Error(event.error.message || event.error);
+            }
+            if (!Array.isArray(event.choices)) {
+                throw new Error("Formato de respuesta inesperado");
+            }
+            const choice = event.choices.find(item => item.index === 0) || event.choices[0];
+            if (!choice) return;
+            if (choice.finish_reason) finishReason = choice.finish_reason;
+            const content = choice.delta?.content;
+            if (content != null) {
+                if (typeof content !== "string") {
+                    throw new Error("Formato de respuesta inesperado");
+                }
+                raw += content;
+                onContent(extractStreamingAnswer(raw));
+            }
+        } else if (line.startsWith("data:")) {
+            eventData.push(line.slice(5).replace(/^ /, ""));
+        } else if (line === "data") {
+            eventData.push("");
+        }
+    }
+
+    try {
+        while (!completed) {
+            const {value, done} = await reader.read();
+            buffer += decoder.decode(value, {stream: !done});
+            if (done && buffer.endsWith("\r")) buffer += "\n";
+            let newline;
+            while ((newline = buffer.search(/\r\n|\n|\r(?!$)/)) !== -1) {
+                const line = buffer.slice(0, newline);
+                const separatorLength = buffer[newline] === "\r" && buffer[newline + 1] === "\n" ? 2 : 1;
+                buffer = buffer.slice(newline + separatorLength);
+                processLine(line);
+                if (completed) break;
+            }
+            if (done) {
+                if (!completed) throw new Error("La respuesta se interrumpió antes de completarse");
+                break;
+            }
+        }
+        await reader.cancel();
+    } finally {
+        reader.releaseLock();
+    }
+
+    return {answer: extractFinalAnswer(raw), finishReason};
+}
+
 
 async function sendMessage() {
 
@@ -229,6 +323,9 @@ async function sendMessage() {
 
     send.disabled = true;
     send.textContent = "...";
+    const controller = new AbortController();
+    chatRequest = controller;
+    let answerElement = null;
 
     try {
 
@@ -242,12 +339,13 @@ async function sendMessage() {
                         "Content-Type":
                             "application/json"
                     },
+                    signal: controller.signal,
 
                     body:
                         JSON.stringify({
                             messages: messages,
                             max_tokens: config.chat.max_tokens,
-                            stream: false
+                            stream: true
                         })
                 }
             );
@@ -268,44 +366,27 @@ async function sendMessage() {
 
         }
 
-
-        const data =
-            await response.json();
-
-
-        console.log(
-            "Respuesta MLX:",
-            data
-        );
-
-
-        if (
-            !data.choices ||
-            !data.choices[0] ||
-            !data.choices[0].message
-        ) {
-
-            throw new Error(
-                "Formato de respuesta inesperado"
-            );
-
+        if (response.headers.get("X-Chat-Context-Trimmed") === "true") {
+            showMessage("notice",
+                "Para limitar el uso de memoria, se han omitido mensajes antiguos del contexto enviado al modelo. El historial sigue visible.");
         }
 
+        const {answer, finishReason} = await readChatStream(response, content => {
+            if (!content || controller.signal.aborted) return;
+            if (!answerElement) answerElement = showMessage("assistant", content);
+            else answerElement.textContent = content;
+            chat.scrollTop = chat.scrollHeight;
+        });
 
-        const raw =
-            data.choices[0].message.content;
-
-
-        const answer =
-            extractFinalAnswer(raw);
+        if (controller.signal.aborted) return;
 
 
         if (!answer) {
 
             throw new Error(
-                data.choices[0].finish_reason === "length"
+                finishReason === "length"
                     ? "GPT-OSS agotó el límite de tokens antes de responder. " +
-                      "Prueba con una pregunta más breve o aumenta max_tokens."
+                      "Prueba con una pregunta más breve."
                     : "GPT-OSS no devolvió una respuesta final"
             );
 
@@ -318,11 +399,13 @@ async function sendMessage() {
         });
 
 
-        showMessage(
-            "assistant",
-            answer
-        );
+        if (answerElement) answerElement.textContent = answer;
+        else showMessage("assistant", answer);
 
+        if (finishReason === "length") {
+            showMessage("notice",
+                "La respuesta puede estar incompleta: se alcanzó el límite de tokens de salida.");
+        }
 
         saveConversation();
 
@@ -330,17 +413,23 @@ async function sendMessage() {
 
     catch (error) {
 
+        if (controller.signal.aborted) return;
+        controller.abort();
         console.error(error);
 
-        showMessage(
-            "assistant",
-            "❌ Error: " + error.message
-        );
+        const errorMessage = "❌ Error: " + error.message;
+        if (answerElement) {
+            showMessage("notice",
+                errorMessage + ". La respuesta parcial no se guardará en la conversación.");
+        } else {
+            showMessage("assistant", errorMessage);
+        }
 
     }
 
     finally {
 
+        if (chatRequest === controller) chatRequest = null;
         send.disabled = false;
         send.textContent = "Enviar";
 
@@ -613,6 +702,7 @@ newChat.addEventListener(
             )
         ) {
 
+            if (chatRequest) chatRequest.abort();
             messages = [];
 
             localStorage.removeItem(
